@@ -1,0 +1,289 @@
+#! /usr/bin/env python3
+# Keyboard Teleop for JOINT SPACE control (Smooth Velocity with Acceleration/Deceleration)
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+from std_msgs.msg import Float64MultiArray # For gripper
+from geometry_msgs.msg import Twist # For respawn (optional)
+
+import sys
+import select
+import termios
+import tty
+import threading
+import time
+import numpy as np
+
+# --- Keyboard input setup ---
+settings = termios.tcgetattr(sys.stdin)
+
+def getKey(timeout=0.05): # 20Hz 주기를 위해 타임아웃 0.05s
+    tty.setraw(sys.stdin.fileno())
+    rlist, _, _ = select.select([sys.stdin], [], [], timeout)
+    if rlist:
+        key = sys.stdin.read(1)
+    else:
+        key = ''
+    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
+    return key
+
+# --- Control Mappings ---
+msg = """
+Reading from the keyboard and Publishing Joint Trajectory!
+(Smooth Velocity + Acceleration Mode)
+---------------------------
+Joint Control:
+  Q   W   E   R   T   Y   (Positive velocity for Joints 1-6)
+  A   S   D   F   G   H   (Negative velocity for Joints 1-6)
+  (Hold key to accelerate, release to decelerate)
+
+Gripper Control:
+  Z : Toggle Gripper Open/Close
+
+Other:
+  P : Print Current Joint States
+  SPACE : Stop Arm Motion
+  CTRL-C : Quit
+---------------------------
+"""
+
+# ✨ 1. 제어 파라미터 수정 (초기 반응성 증가)
+CONTROL_HZ = 20.0             # 제어 루프 주파수 (Hz) (20Hz로 부드럽게)
+MAX_JOINT_VELOCITY = 0.1      # 최대 관절 속도 (rad/s) (적당한 속도)
+# ✨ [핵심 수정] 가속도 스텝을 0.02 -> 0.15로 대폭 상향
+JOINT_ACCELERATION_STEP = 0.5 # 키를 누를 때마다 속도에 더해지는 값 (초기 반응성)
+VELOCITY_DECAY = 0.05         # ✨ 감속 비율을 0.85 -> 0.80으로 변경 (더 빨리 멈춤)
+TIME_TO_REACH_SCALE = 1.2     # 궤적 겹침 방지 (유지)
+
+# Map keys to joint index and *direction* (1 or -1)
+key_bindings = {
+    # Positive
+    'q': (0, 1), 'w': (1, 1), 'e': (2, 1),
+    'r': (3, 1), 't': (4, 1), 'y': (5, 1),
+    # Negative
+    'a': (0, -1), 's': (1, -1), 'd': (2, -1),
+    'f': (3, -1), 'g': (4, -1), 'h': (5, -1),
+}
+
+# --- Node Class ---
+class TeleopKeyboardJoint(Node):
+    def __init__(self):
+        super().__init__('keyboard_teleop_joint')
+
+        self.joint_pub = self.create_publisher(
+            JointTrajectory, '/joint_trajectory_controller/joint_trajectory', 10)
+        self.gripper_pub = self.create_publisher(
+            Float64MultiArray, '/position_controller/commands', 10)
+        self.joint_state_sub = self.create_subscription(
+            JointState, '/joint_states', self.joint_state_callback, 10)
+
+        # Robot state variables
+        self.joint_names = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
+        self.current_joint_positions = None # 실제 로봇 관절 위치 (피드백 용)
+        self.commanded_joint_positions = None # 내부적으로 관리하는 목표 위치
+
+        self.gripper_joint_name = 'gripper_left_joint'
+        self.gripper_min = -0.01
+        self.gripper_max = 0.0
+        self.current_gripper_pos = None
+        self.gripper_is_open = True
+
+        self.control_hz = CONTROL_HZ
+        self.control_period = 1.0 / self.control_hz
+        
+        self.target_velocities = np.zeros(len(self.joint_names))
+        self.key_lock = threading.Lock() 
+
+        self.key_thread = threading.Thread(target=self.key_listener_loop, daemon=True)
+        self.control_timer = self.create_timer(self.control_period, self.control_loop_callback)
+        
+        self.running = False
+
+        self.get_logger().info(f"Joint Teleop Node (Smooth) Started. Control loop @ {self.control_hz}Hz.")
+        self.get_logger().info(f"MAX_VEL: {MAX_JOINT_VELOCITY}, ACCEL_STEP: {JOINT_ACCELERATION_STEP}, DECAY: {VELOCITY_DECAY}")
+        self.get_logger().info("Waiting for first valid joint state to start...")
+
+    def joint_state_callback(self, msg: JointState):
+        """Update current joint positions and gripper state."""
+        if self.current_joint_positions is None:
+             self.current_joint_positions = np.zeros(len(self.joint_names))
+
+        pos_dict = dict(zip(msg.name, msg.position))
+        all_found = True
+        
+        temp_positions = np.zeros(len(self.joint_names))
+        for i, name in enumerate(self.joint_names):
+            if name in pos_dict:
+                temp_positions[i] = pos_dict[name]
+            else:
+                 if not hasattr(self, f"warned_{name}"):
+                     self.get_logger().warn(f"Joint '{name}' not found in /joint_states.", once=True)
+                     setattr(self, f"warned_{name}", True)
+                 all_found = False
+        
+        if all_found:
+            self.current_joint_positions = temp_positions 
+
+            if not self.running:
+                self.commanded_joint_positions = np.copy(self.current_joint_positions) 
+                self.get_logger().info("Received initial joint states. Ready for keyboard input.")
+                print(msg) 
+                self.running = True
+                self.key_thread.start()
+
+        if self.gripper_joint_name in pos_dict:
+             self.current_gripper_pos = pos_dict[self.gripper_joint_name]
+        elif self.current_gripper_pos is None:
+            self.get_logger().warn(f"Gripper joint '{self.gripper_joint_name}' not found.", once=True)
+
+
+    def key_listener_loop(self):
+        """Handles keyboard input (non-blocking) and updates target_velocities."""
+        print(msg)
+        tty.setraw(sys.stdin.fileno())
+        
+        while rclpy.ok() and self.running:
+            key = getKey(timeout=self.control_period) # 20Hz로 키 확인
+            
+            with self.key_lock:
+                if key == '\x03': # CTRL-C
+                    self.get_logger().info("CTRL-C pressed, shutting down teleop node.")
+                    self.running = False
+                    if rclpy.ok(): rclpy.shutdown()
+                    break
+
+                elif key in key_bindings:
+                    joint_index, direction = key_bindings[key]
+                    # ✨ 2. 가속도 적용 방식 변경: 키를 누르면 즉시 해당 스텝만큼 속도 *설정* (덮어쓰기)
+                    #    (기존: += (가속도))
+                    self.target_velocities[joint_index] = direction * JOINT_ACCELERATION_STEP
+                
+                elif key == ' ': # Stop
+                    self.target_velocities = np.zeros(len(self.joint_names))
+                    if self.current_joint_positions is not None:
+                        self.commanded_joint_positions = np.copy(self.current_joint_positions)
+                
+                elif key == 'z': # Gripper
+                    self.toggle_gripper()
+                    self.target_velocities = np.zeros(len(self.joint_names))
+                    if self.current_joint_positions is not None:
+                        self.commanded_joint_positions = np.copy(self.current_joint_positions)
+                    
+                elif key == 'p': # Print
+                    self.print_state()
+                
+                elif key == '': # Timeout (No key pressed)
+                    # ✨ 3. 키를 뗐을 때만 감속 적용
+                    self.target_velocities *= VELOCITY_DECAY
+                    self.target_velocities[np.abs(self.target_velocities) < 0.01] = 0.0
+                
+                else: # Any other invalid key
+                    self.target_velocities = np.zeros(len(self.joint_names))
+
+                # 최대 속도 제한
+                self.target_velocities = np.clip(
+                    self.target_velocities, -MAX_JOINT_VELOCITY, MAX_JOINT_VELOCITY
+                )
+        
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
+
+    def print_state(self):
+        if self.current_joint_positions is not None:
+            pos_str = ", ".join([f"{p:.3f}" for p in self.current_joint_positions])
+            vel_str = ", ".join([f"{v:.3f}" for v in self.target_velocities])
+            gripper_str = f"{self.current_gripper_pos:.3f}" if self.current_gripper_pos is not None else "Unknown"
+            print(f"\rCurrent Joints: [{pos_str}] | Gripper: {gripper_str}\nTarget Vels:    [{vel_str}]")
+        else:
+            print("\rCurrent joint positions unknown.")
+
+    def toggle_gripper(self):
+        msg_arr = Float64MultiArray()
+        if self.gripper_is_open:
+            self.get_logger().info("Closing gripper...")
+            msg_arr.data = [self.gripper_min]
+        else:
+            self.get_logger().info("Opening gripper...")
+            msg_arr.data = [self.gripper_max]
+        self.gripper_is_open = not self.gripper_is_open
+        self.gripper_pub.publish(msg_arr)
+        
+    def control_loop_callback(self):
+        """
+        Runs at self.control_hz, reads self.target_velocities,
+        and publishes the next incremental position target based on the *previous target*.
+        """
+        if not self.running or self.commanded_joint_positions is None:
+            return 
+
+        with self.key_lock:
+            velocities = np.copy(self.target_velocities)
+
+        if np.any(np.abs(velocities) > 1e-3):
+            position_increment = velocities * self.control_period
+            
+            # [핵심] "이전에 명령했던 목표 위치"에 증분을 더함
+            self.commanded_joint_positions += position_increment
+            
+            self.publish_joint_command(self.commanded_joint_positions)
+        
+        # 속도가 0이면, 아무것도 발행하지 않음 (컨트롤러가 마지막 목표를 유지)
+
+    def publish_joint_command(self, positions):
+        """Publishes a simple, 1-point JointTrajectory message."""
+        if len(positions) != len(self.joint_names):
+            self.get_logger().error(f"Pos command length mismatch")
+            return
+
+        traj_msg = JointTrajectory()
+        traj_msg.header.stamp = self.get_clock().now().to_msg()
+        traj_msg.joint_names = self.joint_names
+
+        point = JointTrajectoryPoint()
+        point.positions = [float(p) for p in positions]
+        
+        # 도달 시간을 제어 주기보다 약간(1.2배) 길게 설정
+        time_to_reach_sec = self.control_period * TIME_TO_REACH_SCALE 
+        time_to_reach_sec = max(time_to_reach_sec, 0.01) 
+        
+        point.time_from_start.sec = int(time_to_reach_sec)
+        point.time_from_start.nanosec = int((time_to_reach_sec - int(time_to_reach_sec)) * 1e9)
+
+        traj_msg.points = [point] # 1-포인트 궤적
+        self.joint_pub.publish(traj_msg)
+
+    def destroy_node(self):
+        """Ensure terminal settings are restored on shutdown."""
+        self.running = False 
+        if self.key_thread.is_alive():
+             self.key_thread.join(timeout=0.5)
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
+        self.get_logger().info("Keyboard teleop node shut down.")
+        super().destroy_node()
+
+
+def main(args=None):
+    original_settings = termios.tcgetattr(sys.stdin)
+    rclpy.init(args=args)
+    teleop_node = TeleopKeyboardJoint()
+
+    try:
+        rclpy.spin(teleop_node)
+    except KeyboardInterrupt:
+        teleop_node.get_logger().info('KeyboardInterrupt received in main spin.')
+    except Exception as e:
+         teleop_node.get_logger().error(f"Error during spin: {e}")
+         import traceback
+         traceback.print_exc()
+    finally:
+        if teleop_node is not None and rclpy.ok():
+             teleop_node.destroy_node()
+        if rclpy.ok():
+             rclpy.shutdown()
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, original_settings)
+        print("Teleop node shutdown complete.")
+
+
+if __name__ == '__main__':
+    main()

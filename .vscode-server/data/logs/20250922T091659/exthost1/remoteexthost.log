@@ -1,0 +1,15 @@
+2025-09-22 09:17:00.056 [info] Extension host with pid 338 started
+2025-09-22 09:17:00.056 [error] Error: EEXIST: file already exists, open '/robo_imitate/.vscode-server/data/User/workspaceStorage/e39d0cf5b9eaba44c6c1261754aa9845/vscode.lock'
+2025-09-22 09:17:00.056 [info] Lock '/robo_imitate/.vscode-server/data/User/workspaceStorage/e39d0cf5b9eaba44c6c1261754aa9845/vscode.lock': Could not acquire lock, checking if the file is stale.
+2025-09-22 09:17:00.056 [info] Lock '/robo_imitate/.vscode-server/data/User/workspaceStorage/e39d0cf5b9eaba44c6c1261754aa9845/vscode.lock': The pid 1483 appears to be gone.
+2025-09-22 09:17:00.056 [info] Lock '/robo_imitate/.vscode-server/data/User/workspaceStorage/e39d0cf5b9eaba44c6c1261754aa9845/vscode.lock': Deleting a stale lock.
+2025-09-22 09:17:00.086 [info] ExtensionService#_doActivateExtension vscode.emmet, startup: false, activationEvent: 'onLanguage'
+2025-09-22 09:17:00.086 [info] ExtensionService#_doActivateExtension GitHub.copilot-chat, startup: false, activationEvent: 'onChatParticipant:github.copilot.editsAgent'
+2025-09-22 09:17:00.295 [info] Lock '/robo_imitate/.vscode-server/data/User/workspaceStorage/e39d0cf5b9eaba44c6c1261754aa9845/vscode.lock': Lock acquired.
+2025-09-22 09:17:00.368 [info] ExtensionService#_doActivateExtension vscode.git-base, startup: false, activationEvent: 'api', root cause: GitHub.copilot-chat
+2025-09-22 09:17:00.404 [info] ExtensionService#_doActivateExtension vscode.git, startup: false, activationEvent: 'api', root cause: GitHub.copilot-chat
+2025-09-22 09:17:01.087 [info] ExtensionService#_doActivateExtension vscode.github, startup: true, activationEvent: '*'
+2025-09-22 09:17:01.180 [info] Eager extensions activated
+2025-09-22 09:17:01.180 [info] ExtensionService#_doActivateExtension vscode.debug-auto-launch, startup: false, activationEvent: 'onStartupFinished'
+2025-09-22 09:17:01.180 [info] ExtensionService#_doActivateExtension vscode.merge-conflict, startup: false, activationEvent: 'onStartupFinished'
+2025-09-22 09:17:01.180 [info] ExtensionService#_doActivateExtension GitHub.copilot, startup: false, activationEvent: 'onStartupFinished'

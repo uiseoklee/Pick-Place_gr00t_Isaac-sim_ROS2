@@ -1,5 +1,35 @@
+# ROS 2 기본 환경 설정 불러오기
 source /opt/ros/humble/setup.bash
-source /${DOCKERUSER}/ros2_ws/install/local_setup.bash
-source /${DOCKERUSER}/ros2_libs_ws/install/local_setup.bash
-alias cb='colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Debug'
+
+# 각 작업 공간이 빌드되었다면, 해당 환경 설정 불러오기
+if [ -f /robo_imitate/ros2_libs_ws/install/local_setup.bash ]; then
+  source /robo_imitate/ros2_libs_ws/install/local_setup.bash
+fi
+if [ -f /robo_imitate/ros2_ws/install/local_setup.bash ]; then
+  source /robo_imitate/ros2_ws/install/local_setup.bash
+fi
+
+# ROS 2 빌드 전용 alias
+alias cb_ros='deactivate && colcon build --symlink-install'
+
+# ROS Domain ID 환경 변수 설정
 export ROS_DOMAIN_ID=101
+
+# --- 아래 블록을 추가합니다 ---
+# 컨테이너 최초 실행 시 leisaac 자동 설치
+#if [ ! -f /robo_imitate/.leisaac_installed ]; then
+#    echo "--- First time setup: Installing leisaac in editable mode ---"
+#    # 가상환경 활성화
+#    source /robo_imitate/.venv/bin/activate
+#    # leisaac 설치
+#    uv pip install -e /robo_imitate/leisaac/source/leisaac
+#    # 설치 완료 플래그 파일 생성
+#    touch /robo_imitate/.leisaac_installed
+#    echo "--- Leisaac installation complete ---"
+#    # 가상환경 비활성화 (아래 라인에서 다시 활성화되므로)
+#    deactivate
+#fi
+## --- 여기까지 추가 ---
+
+# Python 가상환경 자동 활성화
+#source /robo_imitate/.venv/bin/activate

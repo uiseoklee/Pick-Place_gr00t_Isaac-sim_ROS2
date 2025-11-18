@@ -26,10 +26,12 @@ run:
 		-v /tmp/.X11-unix/:/tmp/.X11-unix:rw \
 		-v /dev/dri:/dev/dri:ro \
 		-v ${ROOT_DIR}:/${DOCKERUSER}/ros2_ws/src/${BASENAME} \
-		-v ${ROOT_DIR}/docker/assets:/${DOCKERUSER}/assets \
+		-v /home/dmsai3/Pick-Place_Imitation-Learning-Isaac-sim-ROS2/xarm_bringup/isaac:/${DOCKERUSER}/assets \
+		-v /home/dmsai3/leisaac:/${DOCKERUSER}/leisaac \
 		-v /dev:/dev:rw \
 		-v ~/robo_imitate/docker/fastdds.xml:/fastdds.xml \
-		-e FASTRTPS_DEFAULT_PROFILES_FILE=/fastdds.xm \
+		-v /home/dmsai3/ur5_simulation:/${DOCKERUSER}/ur5_simulation \
+		-e FASTRTPS_DEFAULT_PROFILES_FILE=/fastdds.xml \
 		--entrypoint bash \
 		-d -it ${BASENAME}-image
 

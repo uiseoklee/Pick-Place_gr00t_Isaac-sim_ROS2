@@ -1,0 +1,3 @@
+2025-09-22 09:09:45.273 [error] [/robo_imitate/.vscode-server/extensions/ms-python.vscode-python-envs-1.8.0-linux-x64]: Extension is not compatible with Code 1.100.2. Extension requires: ^1.104.0-20250815.
+2025-09-22 09:09:45.277 [error] [/robo_imitate/.vscode-server/extensions/ms-python.vscode-pylance-2025.8.2]: Extension is not compatible with Code 1.100.2. Extension requires: ^1.101.0.
+2025-09-22 09:09:45.279 [info] ComputeTargetPlatform: linux-x64

@@ -1,0 +1,552 @@
+#!/usr/bin/env python3
+# NOTE: Manual Episode Manager for EEF SPACE control (Absolute Obs, ABSOLUTE Act), dual cameras, LeRobot format.
+
+import rclpy
+from rclpy.node import Node
+from geometry_msgs.msg import Twist, PoseStamped # Added PoseStamped for EEF
+from sensor_msgs.msg import Image, JointState
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
+from std_msgs.msg import Float64MultiArray
+from cv_bridge import CvBridge, CvBridgeError
+from datetime import datetime
+import numpy as np
+import cv2
+import os
+import argparse
+import sys 
+import select
+import termios
+import tty
+import threading
+import subprocess
+import re
+import time
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import json
+import shutil
+import glob
+import copy 
+import traceback 
+import transforms3d as t3d # Added for EEF (RPY <-> Quat) conversion
+
+# --- Keyboard input setup (No changes) ---
+settings = termios.tcgetattr(sys.stdin)
+
+def getKey():
+    tty.setraw(sys.stdin.fileno())
+    rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
+    if rlist:
+        key = sys.stdin.read(1)
+    else:
+        key = ''
+    termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
+    return key
+
+# --- ROS2 Service Call (No changes) ---
+def call_ros2_service(activate_controllers, deactivate_controllers):
+    """Calls the ROS2 controller manager switch service"""
+    deactivate_list_str = f'["{deactivate_controllers}"]' if deactivate_controllers else '[]'
+    activate_list_str = f'["{activate_controllers}"]' if activate_controllers else '[]'
+    service_name = '/controller_manager/switch_controller'
+    service_type = 'controller_manager_msgs/srv/SwitchController'
+    command = (
+        f'ros2 service call {service_name} {service_type} '
+        f'"{{activate_controllers: {activate_list_str}, '
+        f'deactivate_controllers: {deactivate_list_str}, '
+        f'strictness: 2, activate_asap: true}}"'
+    )
+    ros_domain_id = os.environ.get('ROS_DOMAIN_ID')
+    full_command = f"ROS_DOMAIN_ID={ros_domain_id} {command}" if ros_domain_id else command
+    print(f"Executing: {full_command}")
+    try:
+        result = subprocess.run(full_command, shell=True, check=True, capture_output=True, text=True, timeout=10)
+        success = 'response:' in result.stdout.lower() and 'error' not in result.stderr.lower()
+        print(f"Switching controllers (Activate: {activate_controllers}, Deactivate: {deactivate_controllers}): {'SUCCESS' if success else 'FAILED'}")
+        if not success: print(f"  Service Response (stdout):\n{result.stdout}\n  Service Response (stderr):\n{result.stderr}")
+        return success
+    except subprocess.TimeoutExpired: print(f"Error: Timeout calling ROS 2 service."); return False
+    except subprocess.CalledProcessError as e: print(f"Error calling ROS 2 service (RC: {e.returncode}): {e}\n  Stdout:\n{e.stdout}\n  Stderr:\n{e.stderr}"); return False
+    except Exception as e: print(f"Unexpected error during service call: {e}"); return False
+
+# --- Helper function for rounding (No changes) ---
+def round_floats(value, decimals=5):
+    if isinstance(value, float): return round(value, decimals)
+    elif isinstance(value, (list, np.ndarray)): return [round(x, decimals) if isinstance(x, (float, np.floating)) else x for x in value]
+    return value
+
+# --- Main Node Class ---
+# ( ( [MODIFIED] Renamed class
+class ManualEpisodeManagerEEFAbsolute(Node):
+    def __init__(self, data_dir, hz, precision):
+        # ( ( [MODIFIED] Renamed node
+        super().__init__('manual_episode_manager_eef_absolute') 
+
+        self.Hz = hz
+        self.decimal_precision = precision
+        self.DATA_DIR = data_dir
+        self.is_recording = False
+        # ( Data structure: (timestamp, wrist_img, front_img, pose_msg, gripper_pos)
+        self.episode_data = [] 
+
+        self.latest_wrist_image = None
+        self.latest_front_image = None
+        self.latest_pose = None # ( For storing EEF Pose (PoseStamped)
+        self.latest_gripper_pos = None # ( For storing gripper (float)
+
+        # LeRobot directory setup (No changes)
+        self.root_dir = os.path.abspath(self.DATA_DIR)
+        self.data_chunk_dir = os.path.join(self.root_dir, "data", "chunk-000")
+        self.wrist_video_chunk_dir = os.path.join(self.root_dir, "videos", "chunk-000", "observation.images.wrist")
+        self.front_video_chunk_dir = os.path.join(self.root_dir, "videos", "chunk-000", "observation.images.front")
+        self.episode_index = -1
+        self.global_frame_index = 0
+        self.setup_directories() 
+
+        self.cv_bridge = CvBridge()
+
+        # Subscriptions
+        self.wrist_image_sub = self.create_subscription(Image, '/rgb_wrist', self.wrist_image_callback, 10)
+        self.front_image_sub = self.create_subscription(Image, '/rgb_front', self.front_image_callback, 10)
+        self.joint_sub = self.create_subscription(JointState, '/joint_states', self.joint_state_callback, 10)
+        # ( Added EEF pose subscriber
+        self.pose_sub = self.create_subscription(PoseStamped, '/current_pose', self.pose_callback, 10)
+
+        # Publishers (for init and respawn - no changes)
+        self.publisher_joint_init = self.create_publisher(JointTrajectory, '/joint_trajectory_controller/joint_trajectory', 1)
+        self.publisher_respawn = self.create_publisher(Twist, '/respawn', 1)
+
+        # Keyboard listener thread (No changes)
+        self.listener_thread = threading.Thread(target=self.start_keyboard_listener, daemon=True)
+        self.listener_thread.start()
+        self._recording_timer = None
+
+        # ( ( [MODIFIED] Changed log message
+        self.get_logger().info("Manual EEF (Abs Obs, Abs Act) Episode Manager started.")
+        self.get_logger().info(f"Saving data to: {self.root_dir} at {self.Hz} Hz")
+        self.get_logger().info(f"Using {self.decimal_precision} decimal places.")
+        self.get_logger().info(f"Ready to record next episode: {self.episode_index + 1:06d}")
+        self.print_instructions()
+
+        # Initial pose (using Joint space for safety)
+        self.joint_state_msg_init = JointTrajectory()
+        self.arm_joint_names_ordered = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6']
+        point = JointTrajectoryPoint(positions=[0.00148, 0.06095, 1.164, -0.00033, 1.122, -0.00093],
+                                     time_from_start=rclpy.duration.Duration(seconds=4).to_msg())
+        self.joint_state_msg_init.points = [point]
+        self.joint_state_msg_init.joint_names = self.arm_joint_names_ordered
+
+    # === Directory setup with resume logic ===
+    def setup_directories(self):
+        """Create directories and load existing indices primarily from parquet files."""
+        os.makedirs(self.data_chunk_dir, exist_ok=True); os.makedirs(self.wrist_video_chunk_dir, exist_ok=True); os.makedirs(self.front_video_chunk_dir, exist_ok=True)
+        self.get_logger().info("Data directories ensured.")
+        
+        parquet_files = sorted(glob.glob(os.path.join(self.data_chunk_dir, "episode_*.parquet")))
+        
+        max_index = -1
+        if parquet_files:
+            self.get_logger().info(f"Found {len(parquet_files)} existing parquet files. Scanning...")
+            episode_regex = re.compile(r"episode_(\d{6})\.parquet")
+            for f in parquet_files:
+                match = episode_regex.search(os.path.basename(f))
+                if match:
+                    idx = int(match.group(1))
+                    if idx > max_index: max_index = idx
+        
+        self.episode_index = max_index
+        self.global_frame_index = 0
+        
+        if self.episode_index == -1:
+            self.get_logger().info("No existing episodes found. Starting new dataset from index 0.")
+            self.update_info_json() # Create initial info.json
+            return
+
+        self.get_logger().info(f"Filesystem scan found episodes up to index {self.episode_index}.")
+        
+        info_path = os.path.join(self.root_dir, "info.json")
+        info_json_valid = False
+        try:
+            if os.path.exists(info_path):
+                with open(info_path, 'r') as f: info = json.load(f)
+                expected_total_episodes = self.episode_index + 1
+                if "total_episodes" in info and info["total_episodes"] == expected_total_episodes:
+                    self.global_frame_index = info.get("total_frames", 0)
+                    self.get_logger().info(f"Resuming from in-sync info.json. Total frames: {self.global_frame_index}.")
+                    info_json_valid = True
+                else:
+                    self.get_logger().warn("WARNING: 'info.json' is OUT OF SYNC. Resetting global frame index to 0.")
+                    self.global_frame_index = 0
+            else:
+                self.get_logger().warn("WARNING: 'info.json' not found. Resetting global frame index to 0.")
+                self.global_frame_index = 0
+        except Exception as e:
+            self.get_logger().warn(f"Error reading 'info.json': {e}. Resetting global frame index to 0.")
+            self.global_frame_index = 0
+        
+        # [NEW LOGIC] If info.json failed, read the last parquet file
+        if not info_json_valid and self.episode_index >= 0: # Check if index is valid
+            self.get_logger().warn("Attempting to recover global_frame_index from last parquet file...")
+            try:
+                last_parquet_path = os.path.join(self.data_chunk_dir, f"episode_{self.episode_index:06d}.parquet")
+                df = pd.read_parquet(last_parquet_path, columns=['index'])
+                if not df.empty:
+                    last_global_index = df['index'].iloc[-1]
+                    self.global_frame_index = last_global_index + 1
+                    self.get_logger().info(f"Recovered global_frame_index from parquet. Next index will start at: {self.global_frame_index}")
+                else:
+                    self.get_logger().warn(f"Last parquet file '{last_parquet_path}' was empty. Resetting global_frame_index to 0.")
+                    self.global_frame_index = 0
+            except Exception as e:
+                self.get_logger().error(f"Failed to read last parquet file: {e}. Resetting global_frame_index to 0.")
+                self.global_frame_index = 0
+        
+        self.update_info_json() # Overwrite info.json with scanned info (sync)
+    # === End of setup_directories ===
+
+
+    def print_instructions(self):
+        msg = """
+        Manual EEF (Abs Obs, Abs Act) Episode Manager
+        ---------------------------
+        Press 't' to START recording.
+        Press 'e' to STOP recording and SAVE.
+        Press 'i' to move arm to INITIAL pose AND RESPAWN objects.
+        Press 'q' to QUIT.
+
+        NOTE: Ensure a separate teleop node is running (e.g., joint or cartesian).
+        NOTE: This node saves EEF POSE data from /current_pose.
+        """
+        print(msg)
+
+    # --- Callbacks ---
+    def wrist_image_callback(self, msg):
+        try: img = self.cv_bridge.imgmsg_to_cv2(msg, "bgr8"); self.latest_wrist_image = cv2.resize(img, (224, 224))
+        except CvBridgeError as e: self.get_logger().error(f"Wrist CV Bridge Error: {e}")
+
+    def front_image_callback(self, msg):
+        try: img = self.cv_bridge.imgmsg_to_cv2(msg, "bgr8"); self.latest_front_image = cv2.resize(img, (224, 224))
+        except CvBridgeError as e: self.get_logger().error(f"Front CV Bridge Error: {e}")
+
+    # ( [New Callback]
+    def pose_callback(self, msg: PoseStamped):
+        """Stores the latest EEF pose message."""
+        self.get_logger().debug(f"Pose CB: Received pose for frame {msg.header.frame_id}", throttle_duration_sec=5.0)
+        self.latest_pose = msg
+
+    # ( [Modified] Gripper only
+    def joint_state_callback(self, msg: JointState):
+        """Only processes the gripper joint state."""
+        self.get_logger().debug(f"JointState CB: Received names: {msg.name}")
+        gripper_pos = self.latest_gripper_pos # Start with previous
+        found_gripper = False
+        for i, name in enumerate(msg.name):
+            if name == 'gripper_left_joint':
+                gripper_pos = msg.position[i]
+                found_gripper = True
+                self.get_logger().debug(f"JointState CB: Found gripper '{name}' pos: {gripper_pos:.4f}", throttle_duration_sec=2.0)
+                break
+        
+        if found_gripper:
+            self.latest_gripper_pos = gripper_pos
+        elif self.latest_gripper_pos is None:
+            self.get_logger().warn("JointState CB: Gripper joint not found. Using 0.0.", throttle_duration_sec=2.0)
+            self.latest_gripper_pos = 0.0
+
+    # --- Keyboard Listener (No changes) ---
+    def start_keyboard_listener(self):
+        self.get_logger().info("Keyboard listener started.")
+        while rclpy.ok():
+            key = getKey()
+            if key == 't':
+                try: rclpy.get_global_executor().create_task(self.start_recording())
+                except AttributeError: self.get_logger().warn("Using call_soon_threadsafe fallback."); loop = rclpy.get_event_loop(); loop.call_soon_threadsafe(self.start_recording_sync)
+            elif key == 'e':
+                try: rclpy.get_global_executor().create_task(self.stop_and_save_episode())
+                except AttributeError: self.get_logger().warn("Using call_soon_threadsafe fallback."); loop = rclpy.get_event_loop(); loop.call_soon_threadsafe(self.stop_and_save_episode_sync)
+            elif key == 'i':
+                init_thread = threading.Thread(target=self.initialize_arm_pose, daemon=True); init_thread.start()
+            elif key == 'q':
+                self.get_logger().info("'q' pressed. Signaling shutdown..."); rclpy.shutdown(); break
+
+    # --- Recording Timer Callback ---
+    # ( [Modified] Check for EEF Pose
+    def recording_timer_callback(self):
+        if not self.is_recording: return
+        wrist_status = "OK" if self.latest_wrist_image is not None else "MISSING"
+        front_status = "OK" if self.latest_front_image is not None else "MISSING"
+        pose_status = "OK" if self.latest_pose is not None else "MISSING" # <-- Changed
+        gripper_status = "OK" if self.latest_gripper_pos is not None else "MISSING"
+        self.get_logger().debug(f"Timer CB Check: Wrist={wrist_status}, Front={front_status}, Pose={pose_status}, Gripper={gripper_status}", throttle_duration_sec=1.0) # <-- Changed
+        
+        # Check for latest_pose
+        if self.latest_wrist_image is not None and self.latest_front_image is not None and self.latest_pose is not None and self.latest_gripper_pos is not None:
+            current_time = self.get_clock().now()
+            self.episode_data.append((
+                current_time,
+                self.latest_wrist_image.copy(),
+                self.latest_front_image.copy(),
+                self.latest_pose, # Append the PoseStamped message
+                self.latest_gripper_pos
+            ))
+            if len(self.episode_data) > 0 and len(self.episode_data) % (int(self.Hz) * 5) == 0:
+                self.get_logger().info(f"Recording ep {self.episode_index:06d}... {len(self.episode_data)} frames.", throttle_duration_sec=10)
+
+    # --- Recording Control ---
+    # ( [Modified] Initialize latest_pose
+    async def start_recording(self):
+        if self.is_recording: self.get_logger().warn("Already recording."); return
+        self.episode_index += 1; self.episode_data = []
+        self.latest_wrist_image = None; self.latest_front_image = None; self.latest_pose = None; self.latest_gripper_pos = None # <-- Changed
+        if self._recording_timer is not None: self._recording_timer.cancel()
+        self._recording_timer = self.create_timer(1.0 / self.Hz, self.recording_timer_callback)
+        self.is_recording = True; self.get_logger().info(f"--- Started Recording ep {self.episode_index:06d} ---")
+
+    # ( [Modified] Initialize latest_pose
+    def start_recording_sync(self):
+        if self.is_recording: return
+        self.episode_index += 1; self.episode_data = []
+        self.latest_wrist_image = None; self.latest_front_image = None; self.latest_pose = None; self.latest_gripper_pos = None # <-- Changed
+        if self._recording_timer is not None: self._recording_timer.cancel()
+        self._recording_timer = self.create_timer(1.0 / self.Hz, self.recording_timer_callback)
+        self.is_recording = True; self.get_logger().info(f"--- Started Recording ep {self.episode_index:06d} (sync) ---")
+
+    # stop_and_save_episode
+    async def stop_and_save_episode(self):
+        if not self.is_recording: self.get_logger().warn("Not recording."); return
+        if self._recording_timer is not None: self._recording_timer.cancel(); self._recording_timer = None
+        self.is_recording = False; self.get_logger().info(f"--- Stopping Recording ep {self.episode_index:06d} ---")
+        if len(self.episode_data) < 2: self.get_logger().warn(f"Ep {self.episode_index:06d}: Not enough data. Discarding."); self.episode_index -= 1; self.episode_data = []; return
+        self.get_logger().info(f"Processing {len(self.episode_data)} frames...");
+        try: df = self.create_dataframe()
+        except Exception as e: log_msg = f"DataFrame creation failed: {e}\n{traceback.format_exc()}"; self.get_logger().error(log_msg); self.episode_index -= 1; self.episode_data = []; return
+        
+        os.makedirs(self.data_chunk_dir, exist_ok=True)
+        parquet_path = os.path.join(self.data_chunk_dir, f'episode_{self.episode_index:06d}.parquet');
+        try: table = pa.Table.from_pandas(df); pq.write_table(table, parquet_path); self.get_logger().info(f"Saved {parquet_path}")
+        except Exception as e: log_msg = f"Parquet save failed: {e}\n{traceback.format_exc()}"; self.get_logger().error(log_msg)
+            
+        wrist_images = [d[1] for d in self.episode_data]; front_images = [d[2] for d in self.episode_data]
+        os.makedirs(self.wrist_video_chunk_dir, exist_ok=True); os.makedirs(self.front_video_chunk_dir, exist_ok=True)
+        wrist_video_path = os.path.join(self.wrist_video_chunk_dir, f'episode_{self.episode_index:06d}.mp4'); self.save_video(wrist_images, wrist_video_path, "Wrist")
+        front_video_path = os.path.join(self.front_video_chunk_dir, f'episode_{self.episode_index:06d}.mp4'); self.save_video(front_images, front_video_path, "Front")
+        
+        self.global_frame_index += len(df); self.update_info_json()
+        self.get_logger().info(f"Ep {self.episode_index:06d} saved. Ready for next: {self.episode_index + 1:06d}"); self.episode_data = []
+
+    # stop_and_save_episode_sync
+    def stop_and_save_episode_sync(self):
+        if not self.is_recording: return
+        if self._recording_timer is not None: self._recording_timer.cancel(); self._recording_timer = None
+        self.is_recording = False; self.get_logger().info(f"--- Stopping Recording ep {self.episode_index:06d} (sync) ---")
+        if len(self.episode_data) < 2: self.episode_index -= 1; self.episode_data = []; return
+        self.get_logger().warn("Sync save triggered.");
+        try: df = self.create_dataframe()
+        except Exception as e: log_msg = f"DataFrame creation failed (sync): {e}\n{traceback.format_exc()}"; self.get_logger().error(log_msg); self.episode_index -= 1; self.episode_data = []; return
+            
+        os.makedirs(self.data_chunk_dir, exist_ok=True)
+        parquet_path = os.path.join(self.data_chunk_dir, f'episode_{self.episode_index:06d}.parquet');
+        try: table = pa.Table.from_pandas(df); pq.write_table(table, parquet_path)
+        except Exception as e: log_msg = f"Sync Parquet save failed: {e}\n{traceback.format_exc()}"; self.get_logger().error(log_msg)
+        
+        os.makedirs(self.wrist_video_chunk_dir, exist_ok=True); os.makedirs(self.front_video_chunk_dir, exist_ok=True)
+        wrist_images = [d[1] for d in self.episode_data]; front_images = [d[2] for d in self.episode_data]
+        wrist_video_path = os.path.join(self.wrist_video_chunk_dir, f'episode_{self.episode_index:06d}.mp4'); self.save_video(wrist_images, wrist_video_path, "Wrist")
+        front_video_path = os.path.join(self.front_video_chunk_dir, f'episode_{self.episode_index:06d}.mp4'); self.save_video(front_images, front_video_path, "Front")
+        self.global_frame_index += len(df); self.update_info_json()
+        self.get_logger().info(f"Ep {self.episode_index:06d} saved (sync). Ready for next: {self.episode_index + 1:06d}"); self.episode_data = []
+
+    # --- ( ( [CORE MODIFICATION] Data Processing (EEF Space - ABSOLUTE ACTION) ---
+    def create_dataframe(self):
+        observations_eef = [] # To store [x,y,z,r,p,y,g]
+        timestamps_ns = [] # To store timestamps
+
+        # 1. Process raw data into observation format
+        for timestamp, _, _, pose_msg, gripper_pos in self.episode_data:
+            if pose_msg is None or gripper_pos is None:
+                self.get_logger().warn("Skipping a frame in create_dataframe: missing pose or gripper.", throttle_duration_sec=5.0)
+                continue
+            
+            p, o = pose_msg.pose.position, pose_msg.pose.orientation
+            timestamps_ns.append(timestamp.nanoseconds)
+            
+            # For Observation (Euler)
+            roll, pitch, yaw = t3d.euler.quat2euler([o.w, o.x, o.y, o.z], axes='sxyz')
+            
+            # [x, y, z, roll, pitch, yaw, gripper_pos]
+            current_gripper_pos = float(gripper_pos)
+            state_eef = [p.x, p.y, p.z, roll, pitch, yaw, current_gripper_pos]
+            
+            observations_eef.append(np.round(state_eef, self.decimal_precision))
+
+        # 2. Construct DataFrame
+        df_data = []
+        if not observations_eef: 
+            self.get_logger().warn("No valid frames to create dataframe.")
+            return pd.DataFrame(df_data)
+
+        num_frames = len(observations_eef)
+        start_time_ns = timestamps_ns[0]
+        
+        for i in range(num_frames):
+            elapsed_time_ns = timestamps_ns[i] - start_time_ns
+            df_data.append({
+                'observation.state': observations_eef[i].tolist(),
+                # ( [MODIFIED] Action is saved identically to Observation (absolute value)
+                'action': observations_eef[i].tolist(), 
+                'episode_index': self.episode_index,
+                'frame_index': i,
+                'timestamp': round(elapsed_time_ns / 1e9, self.decimal_precision),
+                'next.reward': 1.0 if i == num_frames - 1 else 0.0,
+                'next.done': True if i == num_frames - 1 else False,
+                'next.success': True if i == num_frames - 1 else False,
+                'index': self.global_frame_index + i,
+                'task_index': 0
+            })
+        return pd.DataFrame(df_data)
+
+    # save_video (No changes)
+    def save_video(self, images, video_path, camera_name="Video"):
+        if not images: self.get_logger().warn(f"No images for {camera_name}."); return
+        try:
+            # Filter out None frames first
+            valid_images = [img for img in images if img is not None and hasattr(img, 'shape')]
+            if not valid_images:
+                self.get_logger().error(f"No valid images found for {camera_name}.")
+                return
+
+            height, width, channels = valid_images[0].shape
+            if channels != 3: self.get_logger().error(f"Invalid shape {valid_images[0].shape} for {camera_name}."); return
+            fourcc = cv2.VideoWriter_fourcc(*'mp4v'); out = cv2.VideoWriter(video_path, fourcc, float(self.Hz), (width, height))
+            if not out.isOpened(): self.get_logger().error(f"Failed to open video writer {video_path}"); return
+            
+            fc = 0
+            for frame in images: # Iterate original list to keep timing
+                if frame is not None and frame.shape == (height, width, channels):
+                    out.write(frame)
+                    fc += 1
+                else:
+                    self.get_logger().warn(f"Invalid frame in {camera_name}, skipping.", throttle_duration_sec=5.0)
+            out.release()
+            
+            if fc > 0: self.get_logger().info(f"Saved {camera_name} video ({fc} frames) to {video_path}")
+            else: self.get_logger().warn(f"No valid frames written for {camera_name}."); os.remove(video_path)
+        except Exception as e: 
+            log_msg = f"Error saving {camera_name} video: {e}\n{traceback.format_exc()}"; self.get_logger().error(log_msg)
+            if os.path.exists(video_path):
+                try: os.remove(video_path)
+                except OSError: pass
+
+    # --- ( ( [CORE MODIFICATION] info.json (EEF Space - ABSOLUTE ACTION) ---
+    def update_info_json(self):
+        """Updates the dataset metadata file (info.json) with current totals."""
+        info_path = os.path.join(self.root_dir, "info.json"); info = {};
+        if os.path.exists(info_path):
+            try:
+                with open(info_path, 'r') as f: info = json.load(f)
+            except Exception as e: self.get_logger().warn(f"Could not read info.json ({e}), overwriting."); info = {}
+        
+        info["total_episodes"] = int(max(0, self.episode_index + 1))
+        info["total_frames"] = int(self.global_frame_index)
+        info["fps"] = float(self.Hz)
+        
+        # ( [MODIFIED] Changed Action names to match absolute observation names
+        absolute_names = ["x", "y", "z", "roll", "pitch", "yaw", "gripper"]
+        action_names = absolute_names
+        observation_names = absolute_names
+        
+        info["features"] = { 
+            "action": {
+                "dtype": "float32", 
+                "shape": [7], # x, y, z, r, p, y, gripper
+                "names": action_names # ( Modified
+            },
+            "observation.state": {
+                "dtype": "float32", 
+                "shape": [7], # x, y, z, r, p, y, gripper
+                "names": observation_names
+            },
+            "observation.images.wrist": {"dtype": "video", "shape": [224, 224, 3], "names": ["height", "width", "channels"]},
+            "observation.images.front": {"dtype": "video", "shape": [224, 224, 3], "names": ["height", "width", "channels"]},
+            "index": {"dtype": "int64", "shape": [1], "names": None}, 
+            "task_index": {"dtype": "int64", "shape": [1], "names": None},
+        }
+        try:
+            with open(info_path, 'w') as f: json.dump(info, f, indent=4)
+        except Exception as e: 
+            log_msg = f"Failed to write info.json: {e}\n{traceback.format_exc()}"; self.get_logger().error(log_msg)
+
+    # --- Initialize Arm Pose (No changes, using Joint space for safety) ---
+    def initialize_arm_pose(self):
+        self.get_logger().info("Attempting to respawn objects AND move arm to initial pose...")
+        cartesian_controller = 'cartesian_motion_controller'; joint_controller = 'joint_trajectory_controller'; success = False
+        
+        try:
+             self.get_logger().info("Publishing to /respawn topic...")
+             self.publisher_respawn.publish(Twist()) # Publish empty Twist message
+             time.sleep(0.5) 
+        except Exception as e: self.get_logger().error(f"Failed to publish to /respawn: {e}")
+            
+        try:
+            self.get_logger().info(f"Ensuring {cartesian_controller} is inactive..."); call_ros2_service('', cartesian_controller); time.sleep(0.5)
+            self.get_logger().info(f"Ensuring {joint_controller} is active...");
+            if not call_ros2_service(joint_controller, ''): self.get_logger().warn(f"Could not confirm {joint_controller} active, proceeding.")
+            time.sleep(0.5); self.joint_state_msg_init.header.stamp = self.get_clock().now().to_msg(); self.publisher_joint_init.publish(self.joint_state_msg_init)
+            self.get_logger().info("Initial pose command sent. Waiting (~4.5s)..."); time.sleep(4.5)
+            self.get_logger().info("Arm is assumed to be in initial pose.")
+            success = True
+        except Exception as e: self.get_logger().error(f"Failed during init pose: {e}")
+
+    # --- Node Destruction (No changes) ---
+    def destroy_node(self):
+        self.get_logger().info("Shutting down Manual Episode Manager...");
+        if self._recording_timer is not None: self._recording_timer.cancel()
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, settings)
+        super().destroy_node()
+
+# --- Main Execution (Class name/description modified) ---
+def main(args=None):
+    original_settings = termios.tcgetattr(sys.stdin)
+    rclpy.init(args=args)
+    # ( ( [MODIFIED] Changed description
+    parser = argparse.ArgumentParser(description='Manual EEF (Abs Obs, Abs Act) Data Recorder (Dual Cam) for LeRobot format')
+    parser.add_argument('--data_dir', type=str, default=os.path.expanduser('test'), help='Directory to save the dataset')
+    parser.add_argument('--hz', type=float, default=10.0, help='Recording frequency (Hz)')
+    parser.add_argument('--precision', type=int, default=5, help='Decimal precision for floats')
+    parser.add_argument('--delete_existing', action='store_true', help='Delete existing data dir.')
+    parser.add_argument('--log-level', type=str, default='INFO', choices=['DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'], help='Set logging level (e.g., DEBUG).')
+
+    parsed_args, _ = parser.parse_known_args(sys.argv[1:])
+    # ( ( [MODIFIED] Matches node name
+    log_level_name = 'manual_episode_manager_eef_absolute' 
+
+    try: log_level_attr = getattr(rclpy.logging.LoggingSeverity, parsed_args.log_level); rclpy.logging.set_logger_level(log_level_name, log_level_attr); print(f"Set log level to {parsed_args.log_level}")
+    except Exception as log_e: print(f"Failed to set log level: {log_e}")
+
+    if parsed_args.delete_existing and os.path.exists(parsed_args.data_dir):
+         print(f"Deleting: '{parsed_args.data_dir}'");
+         try: shutil.rmtree(parsed_args.data_dir)
+         except OSError as e: print(f"Error deleting: {e}"); rclpy.shutdown(); termios.tcsetattr(sys.stdin, termios.TCSADRAIN, original_settings); return
+    elif os.path.exists(parsed_args.data_dir): print(f"WARNING: Directory '{parsed_args.data_dir}' exists. Resuming.")
+
+    manager_node = None
+    try:
+        # ( ( [MODIFIED] Using modified class name
+        manager_node = ManualEpisodeManagerEEFAbsolute(data_dir=parsed_args.data_dir, hz=parsed_args.hz, precision=parsed_args.precision)
+        rclpy.spin(manager_node)
+    except KeyboardInterrupt: print('\nKeyboardInterrupt.')
+    except Exception as e:
+        log_msg = f"Spin failed: {e}\n{traceback.format_exc()}"
+        if manager_node:
+            manager_node.get_logger().error(log_msg)
+        else:
+            print(log_msg)
+    finally:
+        if manager_node is not None and rclpy.ok(): manager_node.destroy_node()
+        if rclpy.ok(): rclpy.shutdown()
+        termios.tcsetattr(sys.stdin, termios.TCSADRAIN, original_settings)
+        print("ROS shutdown complete.")
+
+if __name__ == "__main__":
+    main()

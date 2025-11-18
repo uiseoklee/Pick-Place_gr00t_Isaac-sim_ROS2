@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+
+import rclpy
+from rclpy.node import Node
+from geometry_msgs.msg import PoseStamped 
+from sensor_msgs.msg import Image, JointState
+from std_msgs.msg import Float64MultiArray
+from cv_bridge import CvBridge
+
+import numpy as np
+import cv2
+import time
+import io
+import zmq
+import msgpack
+import threading
+import transforms3d as t3d 
+
+# --- 인코딩/디코딩 함수 (변경 없음) ---
+def encode_custom_classes(obj):
+    if isinstance(obj, np.ndarray):
+        buf = io.BytesIO()
+        np.save(buf, obj, allow_pickle=False)
+        return {"__ndarray_class__": True, "as_npy": buf.getvalue()}
+    return obj
+
+def decode_custom_classes(obj):
+    if isinstance(obj, dict) and "__ndarray_class__" in obj:
+        return np.load(io.BytesIO(obj["as_npy"]), allow_pickle=False)
+    return obj
+
+# --- Gr00tPolicyClient 클래스 (변경 없음) ---
+class Gr00tPolicyClient:
+    def __init__(self, host="localhost", port=5555, timeout_ms=15000):
+        self.host, self.port, self.timeout_ms = host, port, timeout_ms
+        self.context = zmq.Context()
+        self._create_socket()
+        print(f"Connected to GR00T policy server at tcp://{host}:{port}")
+
+    def _create_socket(self):
+        if hasattr(self, "socket"): self.socket.close(0)
+        self.socket = self.context.socket(zmq.REQ)
+        self.socket.setsockopt(zmq.LINGER, 0)
+        self.socket.setsockopt(zmq.RCVTIMEO, self.timeout_ms)
+        self.socket.setsockopt(zmq.SNDTIMEO, self.timeout_ms)
+        self.socket.connect(f"tcp://{self.host}:{self.port}")
+
+    def get_action(self, obs_dict):
+        try:
+            payload = msgpack.packb(obs_dict, default=encode_custom_classes, use_bin_type=True)
+            self.socket.send(payload)
+            resp_raw = self.socket.recv()
+            return msgpack.unpackb(resp_raw, object_hook=decode_custom_classes, raw=False)
+        except zmq.error.Again:
+            print("Timeout waiting for server response. Reconnecting...")
+            self._create_socket()
+        except Exception as e:
+            print(f"Policy client error: {e}. Reconnecting...")
+            self._create_socket()
+        return None
+
+    def close(self):
+        if hasattr(self, "socket"): self.socket.close(0)
+        self.context.term()
+        print("Disconnected from GR00T policy server.")
+
+
+# --- PickAndPlaceGR00T 클래스 (EEF 제어) ---
+class PickAndPlaceGR00T_EEF(Node):
+    def __init__(self):
+        super().__init__('pick_and_place_gr00t_eef')
+        self.get_logger().info("GR00T EEF Control Node (Absolute Action) started")
+
+        self.declare_parameter('instruction', "pick the red block and place it in the basket")
+        self.declare_parameter('gr00t_host', "localhost")
+        self.declare_parameter('gr00t_port', 5555)
+        self.declare_parameter('control_hz', 5.0) 
+
+        self.LANGUAGE_INSTRUCTION = self.get_parameter('instruction').get_parameter_value().string_value
+        host, port = self.get_parameter('gr00t_host').get_parameter_value().string_value, self.get_parameter('gr00t_port').get_parameter_value().integer_value
+        self.control_hz = self.get_parameter('control_hz').get_parameter_value().double_value
+        self.control_period = 1.0 / self.control_hz
+
+        self.GRIPPER_JOINT_NAME = 'gripper_left_joint'
+        self.GRIPPER_MIN, self.GRIPPER_MAX = -0.01, 0.0
+        
+        self.BASE_FRAME_ID = 'link_base' 
+
+        self.latest_wrist_image = None
+        self.latest_front_image = None
+        self.latest_eef_state = None     # [x,y,z,r,p,y] 6-DOF np.array
+        self.latest_gripper_qpos = None  # float
+
+        self.action_buffer = []
+        self.is_moving = False
+        self.control_lock = threading.Lock()
+
+        self.bridge = CvBridge()
+        
+        self.wrist_image_sub = self.create_subscription(Image, '/rgb_wrist', self.wrist_image_callback, 10)
+        self.front_image_sub = self.create_subscription(Image, '/rgb_front', self.front_image_callback, 10)
+        self.joint_state_sub = self.create_subscription(JointState, '/joint_states', self.joint_state_callback, 10)
+        self.pose_sub = self.create_subscription(PoseStamped, '/current_pose', self.pose_callback, 10)
+
+        self.eef_target_pub = self.create_publisher(PoseStamped, '/target_frame', 10) 
+        self.gripper_pub = self.create_publisher(Float64MultiArray, '/position_controller/commands', 1)
+
+        self.policy_client = Gr00tPolicyClient(host=host, port=port)
+        
+        self.move_arm_to_init_pose()
+
+        self.timer = self.create_timer(self.control_period, self.control_loop)
+        self.get_logger().info(f"Node initialized. Control loop @ {self.control_hz}Hz using Cartesian Motion Controller.")
+
+    def move_arm_to_init_pose(self):
+        self.get_logger().info("Moving arm to initial pose (using cartesian_motion_controller)...")
+        
+        init_pos = [0.3, 0.0, 0.3]
+        init_rpy = [np.pi, 0.0, 0.0]
+        
+        quat_wxyz = t3d.euler.euler2quat(init_rpy[0], init_rpy[1], init_rpy[2], axes='sxyz')
+        
+        msg = PoseStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = self.BASE_FRAME_ID
+        msg.pose.position.x = float(init_pos[0])
+        msg.pose.position.y = float(init_pos[1])
+        msg.pose.position.z = float(init_pos[2])
+        msg.pose.orientation.w = float(quat_wxyz[0])
+        msg.pose.orientation.x = float(quat_wxyz[1])
+        msg.pose.orientation.y = float(quat_wxyz[2])
+        msg.pose.orientation.z = float(quat_wxyz[3])
+
+        self.eef_target_pub.publish(msg)
+        
+        self.get_logger().info("Waiting for initial pose movement (4.5s)...")
+        time.sleep(4.5) 
+        self.get_logger().info("Initial pose reached (assumed).")
+
+    # --- Callbacks ---
+    def wrist_image_callback(self, msg):
+        self.latest_wrist_image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+
+    def front_image_callback(self, msg):
+        self.latest_front_image = self.bridge.imgmsg_to_cv2(msg, "bgr8")
+
+    # === ✨ [핵심 수정] 변수명 충돌 해결 ===
+    def pose_callback(self, msg: PoseStamped):
+        """현재 EEF 포즈를 [x,y,z,r,p,y] 6-DOF 배열로 변환하여 저장"""
+        try:
+            # 'p'는 Point 객체로 유지합니다.
+            p = msg.pose.position 
+            o = msg.pose.orientation
+            
+            # 오일러 각을 위한 새 변수 이름(roll, pitch, yaw)을 사용합니다.
+            roll, pitch, yaw = t3d.euler.quat2euler([o.w, o.x, o.y, o.z], axes='sxyz')
+            
+            # 'p' 객체의 .x, .y, .z와 새 오일러 각 변수를 사용합니다.
+            self.latest_eef_state = np.array([
+                p.x, p.y, p.z, 
+                roll, pitch, yaw
+            ], dtype=np.float32)
+            
+        except Exception as e:
+            self.get_logger().error(f"Failed to convert current pose: {e}")
+    # === ✨ 수정 끝 ===
+
+    def joint_state_callback(self, msg: JointState):
+        """오직 그리퍼 관절('gripper_left_joint')의 위치만 저장"""
+        pos_dict = dict(zip(msg.name, msg.position))
+        
+        if self.GRIPPER_JOINT_NAME in pos_dict:
+            self.latest_gripper_qpos = pos_dict[self.GRIPPER_JOINT_NAME]
+        elif self.latest_gripper_qpos is None:
+            self.get_logger().warn(f"Could not find '{self.GRIPPER_JOINT_NAME}'. Using 0.0.", once=True)
+            self.latest_gripper_qpos = 0.0
+
+    def prepare_obs_dict(self):
+        """EEF 공간 데이터(state.single_arm, state.gripper)로 obs_dict 생성"""
+        if self.latest_wrist_image is None or \
+           self.latest_front_image is None or \
+           self.latest_eef_state is None or \
+           self.latest_gripper_qpos is None:
+            return None
+
+        single_arm_state = self.latest_eef_state.reshape(1, 6).astype(np.float32)
+        gripper_state = np.array([self.latest_gripper_qpos]).reshape(1, 1).astype(np.float32)
+
+        wrist_img_resized = cv2.resize(cv2.cvtColor(self.latest_wrist_image, cv2.COLOR_BGR2RGB), (224, 224))
+        front_img_resized = cv2.resize(cv2.cvtColor(self.latest_front_image, cv2.COLOR_BGR2RGB), (224, 224))
+        wrist_img_obs = np.expand_dims(wrist_img_resized, axis=0).astype(np.uint8)
+        front_img_obs = np.expand_dims(front_img_resized, axis=0).astype(np.uint8)
+
+        return { "data": {
+                    "video.wrist": wrist_img_obs,
+                    "video.front": front_img_obs,
+                    "state.single_arm": single_arm_state, 
+                    "state.gripper": gripper_state,      
+                    "annotation.human.task_description": [self.LANGUAGE_INSTRUCTION],
+                }}
+
+    def execute_eef_action(self, arm_target, gripper_target):
+        """모델이 예측한 *절대 목표 EEF 포즈*를 PoseStamped로 변환하여 실행"""
+        
+        next_eef_pose = arm_target.flatten()
+        predicted_gripper_pos = gripper_target.flatten()[0]
+        #print(f"Predicted gripper pos: {predicted_gripper_pos:.4f}")
+
+        GRIPPER_THRESHOLD = (self.GRIPPER_MIN + self.GRIPPER_MAX) / 2.0  
+
+        if predicted_gripper_pos < GRIPPER_THRESHOLD:
+            next_gripper_pos = self.GRIPPER_MIN 
+            log_gripper_state = "CLOSE"
+        else:
+            next_gripper_pos = self.GRIPPER_MAX
+            log_gripper_state = "OPEN"
+
+        try:
+            target_pos = next_eef_pose[0:3]
+            target_rpy = next_eef_pose[3:6]
+            
+            quat_wxyz = t3d.euler.euler2quat(target_rpy[0], target_rpy[1], target_rpy[2], axes='sxyz')
+
+            msg = PoseStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = self.BASE_FRAME_ID 
+            
+            msg.pose.position.x = float(target_pos[0])
+            msg.pose.position.y = float(target_pos[1])
+            msg.pose.position.z = float(target_pos[2])
+            
+            msg.pose.orientation.w = float(quat_wxyz[0])
+            msg.pose.orientation.x = float(quat_wxyz[1])
+            msg.pose.orientation.y = float(quat_wxyz[2])
+            msg.pose.orientation.z = float(quat_wxyz[3])
+
+            self.eef_target_pub.publish(msg)
+
+        except Exception as e:
+            self.get_logger().error(f"Failed to create or publish target pose: {e}")
+            return
+
+        self.gripper_pub.publish(Float64MultiArray(data=[float(next_gripper_pos)]))
+        
+        self.get_logger().debug(f"Executing action. Gripper command: {log_gripper_state} ({next_gripper_pos:.4f})",
+                                 throttle_duration_sec=0.5)
+
+    def control_loop(self):
+        if len(self.action_buffer) == 0:
+            with self.control_lock:
+                if self.is_moving: return
+                self.is_moving = True
+
+            obs_dict = self.prepare_obs_dict()
+            if obs_dict is None:
+                self.get_logger().info("Waiting for observations (wrist, front, current_pose, joint_states)...", throttle_duration_sec=2)
+                with self.control_lock: self.is_moving = False
+                return
+
+            self.get_logger().info("Querying GR00T model for new action plan...")
+            response = self.policy_client.get_action(obs_dict)
+
+            if response and isinstance(response, dict) and 'action.single_arm' in response:
+                arm_actions = response['action.single_arm'] 
+                gripper_actions = response.get('action.gripper', np.zeros_like(arm_actions[:, :1])) 
+
+                self.action_buffer = list(zip(arm_actions, gripper_actions))
+                self.get_logger().info(f"Received and buffered {len(self.action_buffer)} EEF steps.") 
+            else:
+                self.get_logger().warn("Failed to get a valid action plan from the server.")
+
+            with self.control_lock: self.is_moving = False
+
+        if self.action_buffer:
+            next_arm_target, next_gripper_target = self.action_buffer.pop(0)
+            self.execute_eef_action(next_arm_target, next_gripper_target)
+
+    def destroy_node(self):
+        self.get_logger().info("Shutting down node...")
+        self.policy_client.close()
+        super().destroy_node()
+
+def main(args=None):
+    rclpy.init(args=args)
+    gr00t_node = PickAndPlaceGR00T_EEF()
+    try:
+        rclpy.spin(gr00t_node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        gr00t_node.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()

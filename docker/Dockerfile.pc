@@ -21,6 +21,7 @@ RUN apt-get update && apt-get install -y software-properties-common && add-apt-r
 
 RUN apt-get update && apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-overwrite" \
     apt-utils \
+    cmake build-essential \
     ros-humble-rmw-cyclonedds-cpp \
     ros-humble-rviz2 \
     ros-humble-rqt-common-plugins \
@@ -54,6 +55,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends -o Dpkg::Option
     libfuse2 \
     libhidapi-dev \
     && rm -rf /var/lib/apt/lists/*
+    
+RUN apt-get update && \
+    apt-get install -y wget gpg && \
+    wget -qO- https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor > microsoft.gpg && \
+    install -o root -g root -m 644 microsoft.gpg /etc/apt/trusted.gpg.d/ && \
+    sh -c 'echo "deb [arch=amd64] https://packages.microsoft.com/repos/vscode stable main" > /etc/apt/sources.list.d/vscode.list' && \
+    apt-get update && \
+    apt-get install -y code && \
+    rm -rf /var/lib/apt/lists/*    
 
 COPY ./robo_imitate.repos /robo_imitate.repos
 RUN mkdir -p /${DOCKERUSER}/ros2_libs_ws/src/ && \
@@ -72,15 +82,19 @@ COPY ./docker/cyclonedds.xml /etc/cyclonedds.xml
 ENV RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 ENV CYCLONEDDS_URI=/etc/cyclonedds.xml
 ENV DOCKERUSER=${DOCKERUSER}
-
+COPY --from=ghcr.io/astral-sh/uv:0.8.17 /uv /usr/local/bin/uv
+#RUN ln -s /usr/bin/python3 /usr/bin/python
 USER ${DOCKERUSER}
-
-RUN pip3 install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
-RUN pip3 install --no-warn-script-location --user lapx transforms3d
-RUN pip3 install pymap3d pyspacemouse tabulate
+WORKDIR /${DOCKERUSER}
+RUN uv init && uv venv
+#SHELL [".venv/bin/activate"]
+RUN uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+#RUN uv pip install --no-warn-script-location --user lapx transforms3d
+RUN uv pip install lapx transforms3d
+RUN uv pip install pymap3d pyspacemouse tabulate
 
 # dep for imitation model
-RUN pip install 'termcolor>=2.4.0' \
+RUN uv pip install 'termcolor>=2.4.0' \
                 'gdown>=5.1.0' \
                 'hydra-core >=1.3.2'\
                 'einops >=0.8.0'\
@@ -94,6 +108,20 @@ RUN pip install 'termcolor>=2.4.0' \
                 'numpy<1.24' \
                 matplotlib
 
+#WORKDIR /${DOCKERUSER}
+#USER root
+RUN uv pip install 'isaacsim[all,extscache]==4.5.0' --extra-index-url https://pypi.nvidia.com
+RUN uv pip install 'isaaclab[isaacsim,all]==2.1.0' --extra-index-url https://pypi.nvidia.com --index-strategy unsafe-best-match
+#ENV TERM=xterm
+#USER root
+#ENV PYTHONPATH="${PYTHONPATH}:/${DOCKERUSER}/.local/lib/python3.10/site-packages"
+#RUN git clone https://github.com/isaac-sim/IsaacLab.git
+#RUN ln -s /robo_imitate/.local/lib/python3.10/site-packages/isaacsim IsaacLab/_isaac_sim
+#RUN cd IsaacLab && git switch -c v2.1.1 && ./isaaclab.sh --install
+
+RUN uv pip install -e /${DOCKERUSER}/leisaac
+
+USER ${DOCKERUSER}
 COPY ./docker/bashrc /tmp/bashrc
 RUN cat /tmp/bashrc >> /${DOCKERUSER}/.bashrc
 

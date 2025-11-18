@@ -1,0 +1,10 @@
+[filter "lfs"]
+	process = git-lfs filter-process
+	required = true
+	clean = git-lfs clean -- %f
+	smudge = git-lfs smudge -- %f
+[user]
+	email = sqpanda83@gmail.com
+	name = UiSeok Lee
+[credential]
+	helper = "!f() { /robo_imitate/.vscode-server/bin/848b80aeb52026648a8ff9f7c45a9b0a80641e2e/node /tmp/vscode-remote-containers-6069e691-5559-49a3-9718-cc3d7ea4956c.js git-credential-helper $*; }; f"

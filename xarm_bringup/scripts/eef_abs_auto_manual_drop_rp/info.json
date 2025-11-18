@@ -1,0 +1,65 @@
+{
+    "total_episodes": 61,
+    "total_frames": 50645,
+    "fps": 10.0,
+    "features": {
+        "action": {
+            "dtype": "float32",
+            "shape": [
+                7
+            ],
+            "names": [
+                "x_delta",
+                "y_delta",
+                "z_delta",
+                "roll_delta",
+                "pitch_delta",
+                "yaw_delta",
+                "gripper_pos"
+            ]
+        },
+        "observation.state": {
+            "dtype": "float32",
+            "shape": [
+                7
+            ],
+            "names": [
+                "x",
+                "y",
+                "z",
+                "roll",
+                "pitch",
+                "yaw",
+                "gripper_pos"
+            ]
+        },
+        "observation.images.wrist": {
+            "dtype": "str",
+            "shape": [
+                1
+            ],
+            "names": null
+        },
+        "observation.images.front": {
+            "dtype": "str",
+            "shape": [
+                1
+            ],
+            "names": null
+        },
+        "index": {
+            "dtype": "int64",
+            "shape": [
+                1
+            ],
+            "names": null
+        },
+        "task_index": {
+            "dtype": "int64",
+            "shape": [
+                1
+            ],
+            "names": null
+        }
+    }
+}
